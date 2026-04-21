@@ -34,6 +34,8 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <errno.h>
+#include <string>    // For std::string
+
 #if defined(__linux__)
 #include <sys/random.h>
 #endif
@@ -164,6 +166,7 @@ namespace {
         return std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
     }
 
+    static void send_idr_http_request(const std::string& ip);
     static void request_idr_bursts(const char* reason, int request_count, bool allow_pending);
     static void maybe_update_restream_target(bool force);
 
@@ -621,6 +624,35 @@ namespace {
         }
     }
 
+    // Helper for the HTTP GET variant (Raw Socket)
+    static void send_idr_http_request(const std::string& ip) {
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0) return;
+
+        // Set a short timeout so a slow VTX doesn't hang our detached thread
+        struct timeval tv;
+        tv.tv_sec = 1; 
+        tv.tv_usec = 0;
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+
+        sockaddr_in server{};
+        server.sin_family = AF_INET;
+        server.sin_port = htons(8080);
+        inet_pton(AF_INET, ip.c_str(), &server.sin_addr);
+
+        // Non-blocking connect attempt (simple version)
+        if (connect(sock, (struct sockaddr*)&server, sizeof(server)) == 0) {
+            std::stringstream ss;
+            ss << "GET /request/idr HTTP/1.1\r\n"
+            << "Host: " << ip << "\r\n"
+            << "Connection: close\r\n\r\n";
+            std::string request = ss.str();
+            send(sock, request.c_str(), request.length(), 0);
+        }
+        close(sock);
+    }
+
     static void request_idr_bursts(const char* reason, int request_count, bool allow_pending) {
         if (!g_idr_enabled.load(std::memory_order_relaxed)) {
             return;
@@ -659,9 +691,12 @@ namespace {
                         spdlog::info("[IDR] Record refresh confirmed; skipping remaining bursts");
                         break;
                     }
-                    spdlog::info("[IDR] Request 1 burst(s) to {}:{} ({} {}/{})",
-                                 ip, kIdrUdpPort, reason_c, r + 1, request_count);
-                    send_idr_burst(ip);
+                    spdlog::info("[IDR] Request 1 burst(s) to {}:{} ({} {}/{}) + HTTP",
+                                ip, kIdrUdpPort, reason_c, r + 1, request_count);
+                    
+                    send_idr_burst(ip);         // Existing UDP Logic
+                    send_idr_http_request(ip);  // New HTTP Logic
+                    
                     if (r + 1 < request_count) {
                         std::this_thread::sleep_for(
                             std::chrono::milliseconds(kIdrRecordRepeatSpacingMs));
@@ -674,13 +709,16 @@ namespace {
         std::thread([ip, reason_str, request_count]() {
             const char* reason_c = reason_str.empty() ? "no-reason" : reason_str.c_str();
             const bool track_stream = is_stream_idr_reason(reason_c);
-            spdlog::info("[IDR] Request {} burst(s) to {}:{} ({})", request_count, ip, kIdrUdpPort, reason_c);
+            spdlog::info("[IDR] Request {} burst(s) to {}:{} ({}) + HTTP", request_count, ip, kIdrUdpPort, reason_c);
             for (int r = 0; r < request_count; ++r) {
                 if (track_stream && !g_stream_idr_pending.load(std::memory_order_relaxed)) {
                     spdlog::info("[IDR] Stream refresh confirmed; skipping remaining bursts");
                     break;
                 }
-                send_idr_burst(ip);
+                
+                send_idr_burst(ip);         // Existing UDP Logic
+                send_idr_http_request(ip);  // New HTTP Logic
+                
                 if (r + 1 < request_count) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(kIdrRepeatSpacingMs));
                 }
