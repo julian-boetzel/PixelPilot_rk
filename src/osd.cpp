@@ -1172,23 +1172,59 @@ public:
 			auto past = std::chrono::duration_cast<std::chrono::milliseconds>(now - time);
 			double fade_fraction = 1.0 - static_cast<double>(past.count()) / static_cast<double>(timeout.count());
 
-			cairo_text_extents_t extents;
-			cairo_text_extents(cr, msg.c_str(), &extents);
+			// Cairo's `cairo_show_text` does not honour `\n`, so split the
+			// message on newlines and render each line on its own row.
+			std::vector<std::string> lines;
+			{
+				size_t start = 0;
+				while (start <= msg.size()) {
+					size_t nl = msg.find('\n', start);
+					if (nl == std::string::npos) {
+						lines.push_back(msg.substr(start));
+						break;
+					}
+					lines.push_back(msg.substr(start, nl - start));
+					start = nl + 1;
+				}
+			}
+
+			// Compute the bounding box for the whole multi-line message so
+			// the background sits behind every line.
+			double padding = 5.0;
+			double max_width = 0.0;
+			double total_height = 0.0;
+			double line_spacing = 2.0;
+			std::vector<cairo_text_extents_t> extents_per_line(lines.size());
+			for (size_t i = 0; i < lines.size(); ++i) {
+				cairo_text_extents(cr, lines[i].c_str(), &extents_per_line[i]);
+				if (extents_per_line[i].width > max_width) {
+					max_width = extents_per_line[i].width;
+				}
+				total_height += extents_per_line[i].height;
+				if (i + 1 < lines.size()) {
+					total_height += line_spacing;
+				}
+			}
 
 			// Draw popup box
-			double padding = 5.0;
 			cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, fade_fraction / 3.0);
 			cairo_rectangle(cr,
 							x - padding,
 							y_offset + padding,
-							extents.width + (padding * 2), -(extents.height + (padding * 2)));
+							max_width + (padding * 2), -(total_height + (padding * 2)));
 			cairo_fill(cr);
 
-			// Draw popup text
+			// Draw popup text, line by line
 			cairo_set_source_rgba(cr, 255.0, 255.0, 255.0, fade_fraction);
-			cairo_move_to(cr, x, y_offset);
-			cairo_show_text(cr, msg.c_str());
-			y_offset += extents.height + (padding * 2) + 2;
+			uint line_y = y_offset;
+			for (size_t i = lines.size(); i-- > 0; ) {
+				cairo_move_to(cr, x, line_y);
+				cairo_show_text(cr, lines[i].c_str());
+				if (i > 0) {
+					line_y -= extents_per_line[i].height + line_spacing;
+				}
+			}
+			y_offset += total_height + (padding * 2) + 2;
 		}
 	}
 
@@ -1981,30 +2017,37 @@ uint32_t my_get_milliseconds() {
 }
 
 lv_display_t * display;
+static lv_draw_buf_t lvgl_draw_buf1, lvgl_draw_buf2;
+
 void setup_lvgl(osd_thread_params *p) {
 
 	/* Initialize LVGL. */
     lv_init();
 
-	// create the display
-    struct modeset_buf *buf = &p->out->osd_bufs[p->out->osd_buf_switch];
-	display = lv_display_create(buf->width, buf->height);
-
 	// Get the first two buffers from the OSD buffers
 	struct modeset_buf *buf1 = &p->out->osd_bufs[0];
 	struct modeset_buf *buf2 = &p->out->osd_bufs[1];
 
-	// Set the buffers in LVGL
-	lv_display_set_buffers(display, buf1->map, buf2->map, buf1->size, LV_DISPLAY_RENDER_MODE_DIRECT);
+	display = lv_display_create(buf1->width, buf1->height);
+	lv_display_set_color_format(display, LV_COLOR_FORMAT_ARGB8888);
+
+	// Pass the actual DRM pitch (buf->stride) so LVGL's row offsets match the
+	// hardware-aligned scanline stride. lv_display_set_buffers() would recompute
+	// stride as width*bpp and misalign on non-power-of-2 widths like 1366px.
+	lv_draw_buf_init(&lvgl_draw_buf1, buf1->width, buf1->height,
+	                 LV_COLOR_FORMAT_ARGB8888, buf1->stride, buf1->map, buf1->size);
+	lv_draw_buf_init(&lvgl_draw_buf2, buf2->width, buf2->height,
+	                 LV_COLOR_FORMAT_ARGB8888, buf2->stride, buf2->map, buf2->size);
+	lv_display_set_draw_buffers(display, &lvgl_draw_buf1, &lvgl_draw_buf2);
+	lv_display_set_render_mode(display, LV_DISPLAY_RENDER_MODE_DIRECT);
 
 	lv_display_set_flush_cb(display, my_flush_cb);
 
 	lv_tick_set_cb(my_get_milliseconds);
 
-	lv_display_set_color_format(display, LV_COLOR_FORMAT_ARGB8888);
     lv_obj_set_style_bg_opa(lv_screen_active(), LV_OPA_TRANSP, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(lv_layer_bottom(), LV_OPA_TRANSP, LV_PART_MAIN);
-    
+
 }
 
 void *__OSD_THREAD__(void *param) {
